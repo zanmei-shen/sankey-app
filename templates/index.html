@@ -372,7 +372,7 @@
             <label for="startYear">Start Year</label>
             <input
               type="number" id="startYear"
-              min="1993" max="{{ current_year }}"
+              min="1993" max="{{ current_year + 1 }}"
               value="{{ current_year - 5 }}" required
             />
           </div>
@@ -381,7 +381,7 @@
             <label for="endYear">End Year</label>
             <input
               type="number" id="endYear"
-              min="1993" max="{{ current_year }}"
+              min="1993" max="{{ current_year + 1 }}"
               value="{{ current_year - 1 }}" required
             />
           </div>
@@ -511,7 +511,7 @@
             <label for="skYear">Fiscal Year</label>
             <input
               type="number" id="skYear"
-              min="1993" max="{{ current_year }}"
+              min="1993" max="{{ current_year + 1 }}"
               value="{{ current_year - 1 }}" required
             />
           </div>
@@ -548,6 +548,7 @@
       <div id="skLoading" class="sankey-loading hidden" aria-live="polite">Building diagram from SEC filings…</div>
 
       <div id="skOut" class="sankey-out hidden">
+        <p id="skBreakdown" class="sankey-hint" aria-live="polite"></p>
         <div id="skStage" class="sankey-stage" role="img" aria-label="Sankey diagram"></div>
         <p class="sankey-hint">Drag a node to move it. Click a node to change its color. Downloads keep your changes.</p>
         <div class="sankey-actions">
@@ -1229,6 +1230,11 @@
           return;
         }
         skMount(await resp.text());
+        const breakdown = resp.headers.get('X-Sankey-Breakdown') || 'aggregate';
+        const count = resp.headers.get('X-Sankey-Breakdown-Count') || '0';
+        document.getElementById('skBreakdown').textContent = breakdown === 'aggregate'
+          ? 'No dimensional revenue breakdown was available in the selected filing.'
+          : `Best available filing breakdown: ${breakdown} (${count} categories)`;
         skName = `${ticker}_${mode}_${year}_${period}`;
         document.getElementById('skOut').classList.remove('hidden');
       } catch (err) {

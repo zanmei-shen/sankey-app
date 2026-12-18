@@ -42,6 +42,9 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 CURRENT_YEAR = datetime.now().year
+# Fiscal years can run ahead of the calendar year. For example, a company
+# with a September year-end can file Q1 FY2027 before calendar year 2027.
+MAX_FISCAL_YEAR = CURRENT_YEAR + 1
 # Allowed characters for a US exchange ticker: letters, digits, dot, hyphen
 TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
 
@@ -94,15 +97,15 @@ def _validate(ticker: str, start_year: int, end_year: int) -> str:
             status_code=422,
             detail="Invalid ticker. Use letters, digits, dots, or hyphens (max 10 chars).",
         )
-    if not (1993 <= start_year <= CURRENT_YEAR):
+    if not (1993 <= start_year <= MAX_FISCAL_YEAR):
         raise HTTPException(
             status_code=422,
-            detail=f"start_year must be between 1993 and {CURRENT_YEAR}.",
+            detail=f"start_year must be between 1993 and {MAX_FISCAL_YEAR}.",
         )
-    if not (1993 <= end_year <= CURRENT_YEAR):
+    if not (1993 <= end_year <= MAX_FISCAL_YEAR):
         raise HTTPException(
             status_code=422,
-            detail=f"end_year must be between 1993 and {CURRENT_YEAR}.",
+            detail=f"end_year must be between 1993 and {MAX_FISCAL_YEAR}.",
         )
     if start_year > end_year:
         raise HTTPException(status_code=422, detail="start_year must be ≤ end_year.")
@@ -203,8 +206,8 @@ async def api_sankey(
     categories: bool = Query(True, description="income mode: show revenue categories on the left"),
 ):
     """Return a Sankey diagram (SVG) for one fiscal year and period."""
-    if not (1993 <= year <= CURRENT_YEAR):
-        raise HTTPException(status_code=422, detail=f"year must be between 1993 and {CURRENT_YEAR}.")
+    if not (1993 <= year <= MAX_FISCAL_YEAR):
+        raise HTTPException(status_code=422, detail=f"year must be between 1993 and {MAX_FISCAL_YEAR}.")
     ticker = _validate(ticker, year, year)
     period = period.strip().upper()
     mode = mode.strip().lower()
@@ -221,6 +224,8 @@ async def api_sankey(
         headers={
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            "X-Sankey-Breakdown": model.breakdown_axis or "aggregate",
+            "X-Sankey-Breakdown-Count": str(model.breakdown_count),
         },
     )
 

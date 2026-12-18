@@ -76,6 +76,8 @@ class Sankey:
     nodes: list[Node]
     links: list[Link]
     base_value: float         # denominator for the "% of revenue" labels
+    breakdown_axis: str | None = None
+    breakdown_count: int = 0
 
 
 class _Builder:
@@ -364,6 +366,8 @@ def _build_financial_statement(
             b.link("Other gains", "Net income", adj_in)
 
     parts = [f"Net revenues {fmt_money(rev)}", f"Pre-tax income {fmt_money(pretax)}"]
+    breakdown_axis: str | None = None
+    breakdown_count = 0
     if net is not None:
         parts.append(f"Net income {fmt_money(net)}")
     parts.append("bank-style income statement (operating income not reported)")
@@ -375,6 +379,12 @@ def _build_financial_statement(
             log.warning("Revenue categories unavailable for %s: %s", ticker.upper(), exc)
             parts.append("revenue categories not available")
         else:
+            selected = _choose_breakdown(_groups_for(cik, w), rev)
+            if selected:
+                breakdown_axis, selected_members = selected
+                breakdown_axis = _axis_label(breakdown_axis)
+                breakdown_count = len(selected_members)
+                parts.append(f"revenue grouped by {breakdown_axis}")
             for node in b.nodes.values():
                 node.col += 1
             for i, (label, value, color) in enumerate(cats):
@@ -389,6 +399,8 @@ def _build_financial_statement(
         nodes=list(b.nodes.values()),
         links=b.links,
         base_value=rev,
+        breakdown_axis=breakdown_axis,
+        breakdown_count=breakdown_count,
     )
 
 
@@ -528,6 +540,8 @@ def build_income_statement(
                     b.link("Other gains", "Net income", adj_in)
 
     parts = [f"Revenue {fmt_money(rev)}"]
+    breakdown_axis: str | None = None
+    breakdown_count = 0
     parts.append(f"Operating {'income' if op >= 0 else 'loss'} {fmt_money(abs(op))}")
     if net is not None:
         parts.append(f"Net {'income' if net >= 0 else 'loss'} {fmt_money(abs(net))}")
@@ -541,6 +555,12 @@ def build_income_statement(
             log.warning("Revenue categories unavailable for %s: %s", ticker.upper(), exc)
             parts.append("revenue categories not available")
         else:
+            selected = _choose_breakdown(_groups_for(cik, w), rev)
+            if selected:
+                breakdown_axis, selected_members = selected
+                breakdown_axis = _axis_label(breakdown_axis)
+                breakdown_count = len(selected_members)
+                parts.append(f"revenue grouped by {breakdown_axis}")
             for n in b.nodes.values():
                 n.col += 1
             for i, (label, value, color) in enumerate(cats):
@@ -555,6 +575,8 @@ def build_income_statement(
         nodes=list(b.nodes.values()),
         links=b.links,
         base_value=rev,
+        breakdown_axis=breakdown_axis,
+        breakdown_count=breakdown_count,
     )
 
 
@@ -569,8 +591,11 @@ _SKIP_AXES = frozenset({"ConsolidationItemsAxis", "ConsolidatedEntitiesAxis"})
 _SKIP_MEMBER = re.compile(r"total|consolidat|eliminat|reconcil", re.I)
 _REVENUE_SET = frozenset(_REVENUE_TAGS)
 
-# One parsed instance: (concept, start, end, axis, member, value)
-_Fact = tuple[str, str, str, str, str, float]
+# One parsed instance: (concept, start, end, dimensions, value).  Keeping all
+# dimensions lets candidate selection inspect the filing without losing facts
+# from contexts such as segment × product.  Current graph projections use
+# single-axis facts only, which avoids double-counting until roll-ups are added.
+_Fact = tuple[str, str, str, tuple[tuple[str, str], ...], float]
 _instance_cache: dict[str, list[_Fact]] = {}
 _instance_lock = threading.Lock()
 
@@ -616,13 +641,13 @@ def _parse_instance(cik: str, accn: str) -> list[_Fact]:
         if local not in _REVENUE_SET or "us-gaap" not in el.tag:
             continue
         ctx = contexts.get(el.get("contextRef", ""))
-        if ctx is None or len(ctx[2]) != 1 or not el.text:
+        if ctx is None or not el.text:
             continue
         try:
             value = float(el.text)
         except ValueError:
             continue
-        facts.append((local, ctx[0], ctx[1], ctx[2][0][0], ctx[2][0][1], value))
+        facts.append((local, ctx[0], ctx[1], ctx[2], value))
     del root
 
     with _instance_lock:
@@ -633,11 +658,14 @@ def _parse_instance(cik: str, accn: str) -> list[_Fact]:
 
 
 def _axis_groups(cik: str, accn: str, start: str, end: str) -> dict[str, dict[str, float]]:
-    """{axis: {member: revenue}} for single-dimension revenue facts in the exact window."""
+    """{axis: {member: revenue}} for single-axis facts in the exact window."""
     groups: dict[str, dict[str, float]] = {}
     facts = [f for f in _parse_instance(cik, accn) if f[1] == start and f[2] == end]
     for concept in _REVENUE_TAGS:                     # priority order, first value wins
-        for c, _, _, axis, member, value in facts:
+        for c, _, _, dimensions, value in facts:
+            if len(dimensions) != 1:
+                continue
+            axis, member = dimensions[0]
             if c == concept and axis not in _SKIP_AXES and not _SKIP_MEMBER.search(member):
                 groups.setdefault(axis, {}).setdefault(member, value)
     return groups
@@ -696,7 +724,6 @@ def _groups_for(cik: str, w: _Window) -> dict[str, dict[str, float]]:
 
 # ── Revenue categories (left column of the income statement chart) ─────────────────────
 
-_CATEGORY_AXES = ("ProductOrServiceAxis", "StatementBusinessSegmentsAxis")
 MAX_CATEGORIES = 8
 _PARTITION_MAX_MEMBERS = 14      # 2**14 subsets at most
 _PARTITION_TOL = 0.002
@@ -737,18 +764,14 @@ def _partition(members: dict[str, float], rev: float) -> dict[str, float] | None
 
 
 def _revenue_categories(cik: str, w: _Window, rev: float) -> list[tuple[str, float, str]]:
-    """[(label, value, colour)] for the left column; raises SankeyUnavailable if none fit."""
+    """Return the best filing-specific revenue breakdown for the left column."""
     groups = _groups_for(cik, w)
-    chosen: dict[str, float] | None = None
-    for axis in _CATEGORY_AXES:
-        if axis in groups:
-            chosen = _partition(groups[axis], rev)
-            if chosen:
-                break
-    if not chosen:
+    chosen = _choose_breakdown(groups, rev)
+    if chosen is None:
         raise SankeyUnavailable(f"No revenue categories that add up to revenue for {w.label}.")
+    _, selected = chosen
 
-    ordered = sorted(chosen.items(), key=lambda kv: -kv[1])
+    ordered = sorted(selected.items(), key=lambda kv: -kv[1])
     if len(ordered) > MAX_CATEGORIES:
         head, tail = ordered[: MAX_CATEGORIES - 1], ordered[MAX_CATEGORIES - 1:]
         ordered = head + [("Other", sum(v for _, v in tail))]
@@ -763,16 +786,39 @@ def _revenue_categories(cik: str, w: _Window, rev: float) -> list[tuple[str, flo
     return out
 
 
-def _choose_axis(groups: dict[str, dict[str, float]], rev: float) -> tuple[str, dict[str, float]] | None:
-    ordered = [a for a in _AXIS_PREFERENCE if a in groups] + sorted(
-        a for a in groups if a not in _AXIS_PREFERENCE
+def _axis_label(axis: str) -> str:
+    """Convert an XBRL axis name into a readable label."""
+    label = re.sub(r"Axis$", "", axis)
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", label).lower()
+
+
+def _choose_breakdown(
+    groups: dict[str, dict[str, float]], rev: float,
+) -> tuple[str, dict[str, float]] | None:
+    """Choose the most detailed non-overlapping axis that reconciles to revenue.
+
+    Filing-specific axes are ranked by member count first, then reconciliation
+    error.  This deliberately avoids assuming that product, business segment,
+    or geography is always the most useful breakdown for every issuer.
+    """
+    candidates: list[tuple[int, float, int, str, dict[str, float]]] = []
+    preference = {
+        "StatementBusinessSegmentsAxis": 3,
+        "ProductOrServiceAxis": 2,
+        "StatementGeographicalAxis": 1,
+    }
+    for axis, members in groups.items():
+        selected = _partition(members, rev)
+        if not selected:
+            continue
+        error = abs(sum(selected.values()) - rev) / rev
+        candidates.append((len(selected), error, preference.get(axis, 0), axis, selected))
+    if not candidates:
+        return None
+    _, _, _, axis, selected = max(
+        candidates, key=lambda item: (item[0], -item[1], item[2], item[3])
     )
-    for axis in ordered:
-        members = {m: v for m, v in groups[axis].items() if v > EPS}
-        total = sum(members.values())
-        if len(members) >= 2 and 0.5 * rev <= total <= 1.03 * rev:
-            return axis, members
-    return None
+    return axis, selected
 
 
 def build_segments(ticker: str, year: int, period: str) -> Sankey:
@@ -785,7 +831,7 @@ def build_segments(ticker: str, year: int, period: str) -> Sankey:
 
     groups = _groups_for(cik, w)
 
-    chosen = _choose_axis(groups, rev)
+    chosen = _choose_breakdown(groups, rev)
     if chosen is None:
         raise SankeyUnavailable(
             f"No revenue-by-segment breakdown that adds up to total revenue was found for {w.label}."
@@ -805,14 +851,15 @@ def build_segments(ticker: str, year: int, period: str) -> Sankey:
         b.node("Other / unallocated", 0, C_OTHER, len(ordered))
         b.link("Other / unallocated", "Total revenue", rest, C_OTHER)
 
-    axis_label = re.sub(r"Axis$", "", axis)
-    axis_label = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", axis_label)
+    axis_label = _axis_label(axis)
     return Sankey(
         title=f"{_display_name(name, ticker)} — Revenue by segment, {w.label}",
-        subtitle=f"Total revenue {fmt_money(rev)}  ·  grouped by {axis_label.lower()}",
+        subtitle=f"Total revenue {fmt_money(rev)}  ·  grouped by {axis_label}",
         nodes=list(b.nodes.values()),
         links=b.links,
         base_value=rev,
+        breakdown_axis=axis_label,
+        breakdown_count=len(members),
     )
 
 
